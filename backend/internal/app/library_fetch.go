@@ -12,11 +12,11 @@ import (
 	"time"
 )
 
-// forceHongguoOnly 本仓库为红果独立版，默认强制仅红果（ldflags 可再覆盖）
-var forceHongguoOnly = "1"
+// forceHongguoOnly 红果版二进制用 ldflags 注入 "1"，无需环境变量
+var forceHongguoOnly string
 
 // hongguoOnlyEnabled 红果版：只保留红果源
-// 默认开启；编译注入 forceHongguoOnly 或环境变量 JUKU_HONGGUO_ONLY 可覆盖
+// 编译注入 forceHongguoOnly=1，或环境变量 JUKU_HONGGUO_ONLY=1
 func hongguoOnlyEnabled() bool {
 	if forceHongguoOnly == "1" {
 		return true

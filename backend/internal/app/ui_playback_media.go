@@ -97,7 +97,7 @@ func (app *UIApp) playbackMediaGatewayURL(session string, episode int, track str
 	if version > 0 {
 		query.Set("version", strconv.FormatUint(version, 10))
 	}
-	return "/api/ui/playback/media/file?" + query.Encode()
+	return "/api/ui/playback/media/file/episode.mp4?" + query.Encode()
 }
 
 // handlePlaybackMediaFile 网关：本地文件直出，远端可 302 或反代。
@@ -146,8 +146,31 @@ func (app *UIApp) handlePlaybackMediaFile(writer http.ResponseWriter, request *h
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(request.Context(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(request.Context(), 30*time.Minute)
 	defer cancel()
+	// 解密缓存命中则直接 ServeFile（支持 Range）；未命中先完整解密再传，保证文件可播。
+	if track == "video" {
+		if _, cachedPath, cacheErr := app.downloader.ensurePlaybackCacheFile(ctx, task); cacheErr == nil {
+			if ok, size := existingGood(cachedPath, 1<<20); ok {
+				app.downloader.recordDiagnostic(diagnosticEvent{
+					Level: "info", Event: "download.served", Source: sourceFromDramaID(task.DramaID),
+					DramaID: task.DramaID, Episode: task.Index, TotalBytes: size,
+					Message: "serve " + filepath.Base(cachedPath),
+				})
+				// 后台预热下一集，缩短批量下载等待。
+				if next, ok := app.playbackTaskForEpisode(session, episode+1); ok {
+					go func(next Task) {
+						bg, cancel := context.WithTimeout(context.Background(), 20*time.Minute)
+						defer cancel()
+						_, _, _ = app.downloader.ensurePlaybackCacheFile(bg, next)
+					}(next)
+				}
+				writer.Header().Set("Content-Type", "video/mp4")
+				http.ServeFile(writer, request, cachedPath)
+				return
+			}
+		}
+	}
 	media, resolveErr := app.resolvePlaybackMediaForPlan(ctx, task)
 	settings := app.playbackSettings()
 	source := canonicalProviderSource(firstNonEmpty(sourceFromDramaID(task.DramaID), task.Chapter.Source))
@@ -167,7 +190,7 @@ func (app *UIApp) handlePlaybackMediaFile(writer http.ResponseWriter, request *h
 		if !filepath.IsAbs(path) {
 			path = filepath.Join(app.cfg.OutputDir, path)
 		}
-		if ok, _ := existingGood(path, 1); ok {
+		if ok, _ := existingGood(path, 1<<20); ok {
 			contentType := mediaMIMEForURL(path)
 			if contentType != "" {
 				writer.Header().Set("Content-Type", contentType)
@@ -272,11 +295,44 @@ func (app *UIApp) tryOriginalPlaybackOpen(request *http.Request, sessionID strin
 		return nil, false
 	}
 
-	// 本地已有文件（完整或半截）交给 HLS/续传路径，避免把断点文件当完整片源
+	// 本地已有大文件才交给续传；几百 KB 的残片必须重下。
 	if task.OutPath != "" {
-		if ok, _ := existingGood(task.OutPath, 1); ok {
+		if ok, _ := existingGood(task.OutPath, 1<<20); ok {
 			return nil, false
 		}
+	}
+
+	cacheCtx, cacheCancel := context.WithTimeout(request.Context(), 30*time.Second)
+	defer cacheCancel()
+	// 优先解密缓存整文件：下载/播放都走直链，避免 HLS 分片拼接与转码。
+	if cachedMedia, cachedPath, cacheErr := app.downloader.ensurePlaybackCacheFile(cacheCtx, task); cacheErr == nil {
+		app.playbackMu.Lock()
+		live := app.playbacks[sessionID]
+		if live == nil || live.run != session.run {
+			app.playbackMu.Unlock()
+			return nil, false
+		}
+		app.touchPlaybackLocked(session)
+		run := session.run
+		app.playbackMu.Unlock()
+		app.downloader.recordDiagnostic(diagnosticEvent{
+			Level: "info", Event: "playback.mode", Source: sourceFromDramaID(task.DramaID),
+			DramaID: task.DramaID, DramaTitle: task.DramaTitle, Episode: task.Index,
+			Message: "cached direct " + filepath.Base(cachedPath),
+		})
+		_ = cachedMedia
+		return map[string]any{
+			"url":        app.playbackMediaGatewayURL(sessionID, episode, "video", version),
+			"run":        run,
+			"duration":   cachedMedia.Duration.Seconds(),
+			"source":     "local",
+			"quality":    firstNonEmptyQuality(quality, cachedMedia.Quality),
+			"qualities":  playbackQualityOptions(cachedMedia),
+			"prefetched": false,
+			"mimeType":   "video/mp4",
+			"mode":       playbackModeCompatibleOriginal,
+			"planMode":   playbackModeCompatibleOriginal,
+		}, true
 	}
 
 	var media providerMedia
